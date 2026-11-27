@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android Release APK
 
 on:
   push:
@@ -23,11 +23,24 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Generate Release Keystore
+        run: |
+          if [ ! -f app/release.jks ]; then
+            keytool -genkeypair -v -keystore app/release.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias netcafe \
+              -storepass netcafe123456 -keypass netcafe123456 \
+              -dname "CN=NetCafeTracker, OU=App, O=Personal, L=Chengdu, S=Sichuan, C=CN"
+          fi
 
-      - name: Upload APK artifact
+      - name: Build Release APK
+        run: gradle assembleRelease
+
+      - name: Rename Release APK
+        run: cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/NetCafeTracker-v1.0.1-release.apk
+
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NetCafeTracker-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: NetCafeTracker-v1.0.1-release
+          path: app/build/outputs/apk/release/NetCafeTracker-v1.0.1-release.apk
