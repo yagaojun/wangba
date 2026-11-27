@@ -1,5 +1,6 @@
 package com.netcafe.tracker
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -9,17 +10,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,12 +31,122 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.netcafe.tracker.data.CafeRecord
-import com.netcafe.tracker.data.NetCafeStorage
-import com.netcafe.tracker.data.todayString
 import com.netcafe.tracker.ui.theme.NetCafeTrackerTheme
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class CafeAccount(
+    val id: Long = System.currentTimeMillis(),
+    val name: String,
+    val balance: Double,
+    val note: String = "",
+    val updatedAt: String = nowString()
+)
+
+data class BalanceLog(
+    val id: Long = System.currentTimeMillis(),
+    val cafeId: Long,
+    val cafeName: String,
+    val type: String, // "topup", "spend", "init"
+    val amount: Double,
+    val balanceAfter: Double,
+    val time: String = nowString(),
+    val note: String = ""
+)
+
+private fun nowString(): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+
+private class BalanceStorage(context: Context) {
+    private val prefs = context.getSharedPreferences("netcafe_balance_prefs_v2", Context.MODE_PRIVATE)
+
+    fun loadCafes(): List<CafeAccount> {
+        val raw = prefs.getString("cafes_json", "[]") ?: "[]"
+        val result = mutableListOf<CafeAccount>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                result.add(
+                    CafeAccount(
+                        id = obj.optLong("id", System.currentTimeMillis() + i),
+                        name = obj.optString("name", ""),
+                        balance = obj.optDouble("balance", 0.0),
+                        note = obj.optString("note", ""),
+                        updatedAt = obj.optString("updatedAt", nowString())
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    fun saveCafes(cafes: List<CafeAccount>) {
+        val arr = JSONArray()
+        cafes.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("balance", c.balance)
+                    put("note", c.note)
+                    put("updatedAt", c.updatedAt)
+                }
+            )
+        }
+        prefs.edit().putString("cafes_json", arr.toString()).apply()
+    }
+
+    fun loadLogs(): List<BalanceLog> {
+        val raw = prefs.getString("logs_json", "[]") ?: "[]"
+        val result = mutableListOf<BalanceLog>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                result.add(
+                    BalanceLog(
+                        id = obj.optLong("id", System.currentTimeMillis() + i),
+                        cafeId = obj.optLong("cafeId", 0L),
+                        cafeName = obj.optString("cafeName", ""),
+                        type = obj.optString("type", "init"),
+                        amount = obj.optDouble("amount", 0.0),
+                        balanceAfter = obj.optDouble("balanceAfter", 0.0),
+                        time = obj.optString("time", nowString()),
+                        note = obj.optString("note", "")
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    fun saveLogs(logs: List<BalanceLog>) {
+        val arr = JSONArray()
+        logs.forEach { l ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", l.id)
+                    put("cafeId", l.cafeId)
+                    put("cafeName", l.cafeName)
+                    put("type", l.type)
+                    put("amount", l.amount)
+                    put("balanceAfter", l.balanceAfter)
+                    put("time", l.time)
+                    put("note", l.note)
+                }
+            )
+        }
+        prefs.edit().putString("logs_json", arr.toString()).apply()
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,63 +154,58 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             NetCafeTrackerTheme {
-                NetCafeTrackerApp()
+                NetCafeBalanceApp()
             }
         }
     }
 }
 
 private enum class AppTab(val label: String) {
-    RECORDS("消费记录"),
-    STATS("网吧统计")
+    BALANCES("网吧余额"),
+    HISTORY("变动明细")
 }
 
-private data class CafeSummary(
-    val cafeName: String,
-    val totalFee: Double,
-    val count: Int,
-    val totalHours: Double
+private data class AdjustRequest(
+    val cafe: CafeAccount,
+    val type: String
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NetCafeTrackerApp() {
+fun NetCafeBalanceApp() {
     val context = LocalContext.current
-    val storage = remember { NetCafeStorage(context) }
+    val storage = remember { BalanceStorage(context) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    var records by remember { mutableStateOf(storage.loadRecords()) }
-    var currentTab by remember { mutableStateOf(AppTab.RECORDS) }
-    var selectedCafe by remember { mutableStateOf("ALL") }
+    var cafes by remember { mutableStateOf(storage.loadCafes()) }
+    var logs by remember { mutableStateOf(storage.loadLogs()) }
+    var currentTab by remember { mutableStateOf(AppTab.BALANCES) }
     var searchQuery by remember { mutableStateOf("") }
-    var showDialog by remember { mutableStateOf(false) }
-    var editingRecord by remember { mutableStateOf<CafeRecord?>(null) }
+    var historyCafeFilter by remember { mutableStateOf<Long?>(null) }
 
-    fun updateRecords(newList: List<CafeRecord>) {
-        records = newList
-        storage.saveRecords(newList)
+    var showCafeDialog by remember { mutableStateOf(false) }
+    var editingCafe by remember { mutableStateOf<CafeAccount?>(null) }
+    var adjustRequest by remember { mutableStateOf<AdjustRequest?>(null) }
+
+    fun persist(newCafes: List<CafeAccount>, newLogs: List<BalanceLog>) {
+        cafes = newCafes
+        logs = newLogs
+        storage.saveCafes(newCafes)
+        storage.saveLogs(newLogs)
     }
 
-    val uniqueCafes = remember(records) { records.map { it.cafeName }.distinct() }
-    if (selectedCafe != "ALL" && selectedCafe !in uniqueCafes) {
-        selectedCafe = "ALL"
-    }
+    val totalBalance = remember(cafes) { cafes.sumOf { it.balance } }
+    val totalTopup = remember(logs) { logs.filter { it.type == "topup" }.sumOf { it.amount } }
+    val totalSpend = remember(logs) { logs.filter { it.type == "spend" }.sumOf { it.amount } }
 
-    val filteredRecords = remember(records, selectedCafe, searchQuery) {
+    val filteredCafes = remember(cafes, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.getDefault())
-        records.filter { rec ->
-            (selectedCafe == "ALL" || rec.cafeName == selectedCafe) &&
-                (q.isEmpty() || rec.cafeName.lowercase(Locale.getDefault()).contains(q) ||
-                    rec.note.lowercase(Locale.getDefault()).contains(q))
-        }.sortedWith(compareByDescending<CafeRecord> { it.date }.thenByDescending { it.id })
+        cafes.filter {
+            q.isEmpty() || it.name.lowercase(Locale.getDefault()).contains(q) ||
+                it.note.lowercase(Locale.getDefault()).contains(q)
+        }.sortedByDescending { it.balance }
     }
-
-    val summarySource = if (currentTab == AppTab.RECORDS) filteredRecords else records
-    val totalFee = summarySource.sumOf { it.fee }
-    val totalCount = summarySource.size
-    val cafeCount = summarySource.map { it.cafeName }.distinct().size
-    val avgFee = if (totalCount > 0) totalFee / totalCount else 0.0
 
     Scaffold(
         topBar = {
@@ -116,7 +221,7 @@ fun NetCafeTrackerApp() {
                         Column {
                             Text("网费记", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Material Design 3 · 网吧消费统计",
+                                "网吧名称与剩余余额统计",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -129,26 +234,26 @@ fun NetCafeTrackerApp() {
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = {
-                    editingRecord = null
-                    showDialog = true
+                    editingCafe = null
+                    showCafeDialog = true
                 },
                 icon = { Icon(Icons.Outlined.Add, contentDescription = null) },
-                text = { Text("记一笔") }
+                text = { Text("添加网吧") }
             )
         },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    selected = currentTab == AppTab.RECORDS,
-                    onClick = { currentTab = AppTab.RECORDS },
-                    icon = { Icon(Icons.Outlined.ReceiptLong, contentDescription = null) },
-                    label = { Text(AppTab.RECORDS.label) }
+                    selected = currentTab == AppTab.BALANCES,
+                    onClick = { currentTab = AppTab.BALANCES },
+                    icon = { Icon(Icons.Outlined.AccountBalanceWallet, contentDescription = null) },
+                    label = { Text(AppTab.BALANCES.label) }
                 )
                 NavigationBarItem(
-                    selected = currentTab == AppTab.STATS,
-                    onClick = { currentTab = AppTab.STATS },
-                    icon = { Icon(Icons.Outlined.BarChart, contentDescription = null) },
-                    label = { Text(AppTab.STATS.label) }
+                    selected = currentTab == AppTab.HISTORY,
+                    onClick = { currentTab = AppTab.HISTORY },
+                    icon = { Icon(Icons.Outlined.History, contentDescription = null) },
+                    label = { Text(AppTab.HISTORY.label) }
                 )
             }
         }
@@ -159,83 +264,58 @@ fun NetCafeTrackerApp() {
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp)
         ) {
-            SummaryHeroCard(
-                scopeLabel = if (currentTab == AppTab.RECORDS && (selectedCafe != "ALL" || searchQuery.isNotBlank())) {
-                    "当前筛选网费合计"
-                } else {
-                    "累计网费支出"
-                },
-                totalFee = totalFee,
-                totalCount = totalCount,
-                cafeCount = cafeCount,
-                avgFee = avgFee
+            BalanceHeroCard(
+                totalBalance = totalBalance,
+                cafeCount = cafes.size,
+                totalTopup = totalTopup,
+                totalSpend = totalSpend
             )
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (currentTab == AppTab.RECORDS) {
+            if (currentTab == AppTab.BALANCES) {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("搜索网吧名字或备注...") },
+                    placeholder = { Text("搜索网吧名称或备注...") },
                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                     singleLine = true,
                     shape = RoundedCornerShape(28.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedCafe == "ALL",
-                        onClick = { selectedCafe = "ALL" },
-                        label = { Text("全部网吧") }
-                    )
-                    uniqueCafes.forEach { cafe ->
-                        FilterChip(
-                            selected = selectedCafe == cafe,
-                            onClick = { selectedCafe = cafe },
-                            label = { Text(cafe) }
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                if (filteredRecords.isEmpty()) {
+                if (filteredCafes.isEmpty()) {
                     EmptyStateCard(
-                        title = if (records.isEmpty()) "还没有网费记录" else "没有匹配的记录",
-                        subtitle = if (records.isEmpty()) "点击右下角「记一笔」添加你的第一条网吧消费。" else "试试清空搜索关键词或切换到「全部网吧」。"
+                        title = if (cafes.isEmpty()) "还没有记录网吧余额" else "没有找到匹配的网吧",
+                        subtitle = if (cafes.isEmpty()) "点击右下角「添加网吧」，输入网吧名称和当前还剩多少钱。" else "试试更换搜索关键词。"
                     )
                 } else {
                     LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(bottom = 88.dp)
                     ) {
-                        items(filteredRecords, key = { it.id }) { rec ->
-                            RecordItemCard(
-                                record = rec,
+                        items(filteredCafes, key = { it.id }) { cafe ->
+                            CafeBalanceCard(
+                                cafe = cafe,
+                                onTopup = { adjustRequest = AdjustRequest(cafe, "topup") },
+                                onSpend = { adjustRequest = AdjustRequest(cafe, "spend") },
                                 onEdit = {
-                                    editingRecord = rec
-                                    showDialog = true
+                                    editingCafe = cafe
+                                    showCafeDialog = true
                                 },
                                 onDelete = {
-                                    val updated = records.filterNot { it.id == rec.id }
-                                    updateRecords(updated)
+                                    val updatedCafes = cafes.filterNot { it.id == cafe.id }
+                                    persist(updatedCafes, logs)
                                     scope.launch {
                                         val res = snackbarHostState.showSnackbar(
-                                            message = "已删除「${rec.cafeName}」",
+                                            message = "已删除「${cafe.name}」",
                                             actionLabel = "撤销",
                                             duration = SnackbarDuration.Short
                                         )
                                         if (res == SnackbarResult.ActionPerformed) {
-                                            updateRecords(listOf(rec) + records)
+                                            persist(listOf(cafe) + cafes, logs)
                                         }
                                     }
                                 }
@@ -244,32 +324,44 @@ fun NetCafeTrackerApp() {
                     }
                 }
             } else {
-                val stats = remember(records) {
-                    records.groupBy { it.cafeName }
-                        .map { (name, list) ->
-                            CafeSummary(
-                                cafeName = name,
-                                totalFee = list.sumOf { it.fee },
-                                count = list.size,
-                                totalHours = list.sumOf { it.hours }
-                            )
-                        }
-                        .sortedByDescending { it.totalFee }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = historyCafeFilter == null,
+                        onClick = { historyCafeFilter = null },
+                        label = { Text("全部网吧") }
+                    )
+                    cafes.forEach { cafe ->
+                        FilterChip(
+                            selected = historyCafeFilter == cafe.id,
+                            onClick = { historyCafeFilter = cafe.id },
+                            label = { Text(cafe.name) }
+                        )
+                    }
                 }
-                val grandTotal = records.sumOf { it.fee }
 
-                if (stats.isEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+
+                val filteredLogs = remember(logs, historyCafeFilter) {
+                    logs.filter { historyCafeFilter == null || it.cafeId == historyCafeFilter }
+                }
+
+                if (filteredLogs.isEmpty()) {
                     EmptyStateCard(
-                        title = "暂无统计数据",
-                        subtitle = "记录网吧消费后，这里会自动汇总各网吧的总花费与占比。"
+                        title = "暂无变动明细",
+                        subtitle = "添加网吧、充值或消费扣费后，这里会自动记录每次余额变化。"
                     )
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 88.dp)
                     ) {
-                        itemsIndexed(stats, key = { _, item -> item.cafeName }) { idx, item ->
-                            CafeStatCard(rank = idx + 1, item = item, grandTotal = grandTotal)
+                        items(filteredLogs, key = { it.id }) { log ->
+                            BalanceLogCard(log)
                         }
                     }
                 }
@@ -277,31 +369,94 @@ fun NetCafeTrackerApp() {
         }
     }
 
-    if (showDialog) {
-        RecordEditorDialog(
-            initial = editingRecord,
-            recentCafes = uniqueCafes.take(6),
-            onDismiss = { showDialog = false },
-            onSave = { saved ->
-                val newList = if (editingRecord != null) {
-                    records.map { if (it.id == saved.id) saved else it }
+    if (showCafeDialog) {
+        CafeEditorDialog(
+            initial = editingCafe,
+            onDismiss = { showCafeDialog = false },
+            onSave = { name, balance, note ->
+                val t = nowString()
+                val current = editingCafe
+                if (current != null) {
+                    val updated = current.copy(name = name, balance = balance, note = note, updatedAt = t)
+                    val newCafes = cafes.map { if (it.id == updated.id) updated else it }
+                    val newLogs = if (current.balance != balance) {
+                        listOf(
+                            BalanceLog(
+                                id = System.currentTimeMillis(),
+                                cafeId = updated.id,
+                                cafeName = name,
+                                type = "init",
+                                amount = abs(balance - current.balance),
+                                balanceAfter = balance,
+                                time = t,
+                                note = "手动修改余额"
+                            )
+                        ) + logs
+                    } else logs
+                    persist(newCafes, newLogs)
                 } else {
-                    listOf(saved) + records
+                    val newId = System.currentTimeMillis()
+                    val newCafe = CafeAccount(id = newId, name = name, balance = balance, note = note, updatedAt = t)
+                    val newLog = BalanceLog(
+                        id = newId + 1,
+                        cafeId = newId,
+                        cafeName = name,
+                        type = "init",
+                        amount = balance,
+                        balanceAfter = balance,
+                        time = t,
+                        note = "初始余额"
+                    )
+                    persist(listOf(newCafe) + cafes, listOf(newLog) + logs)
                 }
-                updateRecords(newList)
-                showDialog = false
+                showCafeDialog = false
+            }
+        )
+    }
+
+    adjustRequest?.let { req ->
+        AdjustBalanceDialog(
+            cafe = req.cafe,
+            type = req.type,
+            onDismiss = { adjustRequest = null },
+            onConfirm = { amount, note ->
+                val t = nowString()
+                val nextBal = if (req.type == "topup") {
+                    ((req.cafe.balance + amount) * 100.0).roundToInt() / 100.0
+                } else {
+                    max(0.0, ((req.cafe.balance - amount) * 100.0).roundToInt() / 100.0)
+                }
+                val newCafes = cafes.map {
+                    if (it.id == req.cafe.id) it.copy(balance = nextBal, updatedAt = t) else it
+                }
+                val newLog = BalanceLog(
+                    id = System.currentTimeMillis(),
+                    cafeId = req.cafe.id,
+                    cafeName = req.cafe.name,
+                    type = req.type,
+                    amount = amount,
+                    balanceAfter = nextBal,
+                    time = t,
+                    note = note
+                )
+                persist(newCafes, listOf(newLog) + logs)
+                adjustRequest = null
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        "${req.cafe.name}${if (req.type == "topup") "充值" else "消费"} ${formatYen(amount)}，还剩 ${formatYen(nextBal)}"
+                    )
+                }
             }
         )
     }
 }
 
 @Composable
-private fun SummaryHeroCard(
-    scopeLabel: String,
-    totalFee: Double,
-    totalCount: Int,
+private fun BalanceHeroCard(
+    totalBalance: Double,
     cafeCount: Int,
-    avgFee: Double
+    totalTopup: Double,
+    totalSpend: Double
 ) {
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -312,9 +467,9 @@ private fun SummaryHeroCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
-            Text(scopeLabel, style = MaterialTheme.typography.labelMedium)
+            Text("所有网吧还剩总余额", style = MaterialTheme.typography.labelMedium)
             Text(
-                text = formatYen(totalFee),
+                text = formatYen(totalBalance),
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(top = 4.dp, bottom = 14.dp)
@@ -323,9 +478,9 @@ private fun SummaryHeroCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                MetricBox("消费次数", "${totalCount} 次", Modifier.weight(1f))
-                MetricBox("去过网吧", "${cafeCount} 家", Modifier.weight(1f))
-                MetricBox("次均网费", formatYen(avgFee), Modifier.weight(1f))
+                MetricBox("已存网吧", "${cafeCount} 家", Modifier.weight(1f))
+                MetricBox("累计充值", formatYen(totalTopup), Modifier.weight(1f))
+                MetricBox("累计消费", formatYen(totalSpend), Modifier.weight(1f))
             }
         }
     }
@@ -345,49 +500,149 @@ private fun MetricBox(label: String, value: String, modifier: Modifier = Modifie
 }
 
 @Composable
-private fun RecordItemCard(
-    record: CafeRecord,
+private fun CafeBalanceCard(
+    cafe: CafeAccount,
+    onTopup: () -> Unit,
+    onSpend: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     ElevatedCard(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = cafe.name.firstOrNull()?.toString() ?: "网",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = cafe.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = if (cafe.note.isNotBlank()) "${cafe.note} · ${cafe.updatedAt}" else "更新于 ${cafe.updatedAt}"
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "还剩余额",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = formatYen(cafe.balance),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (cafe.balance < 10.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = onTopup,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text("+ 充值", fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = onSpend,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text("- 消费", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Row {
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "修改网吧或余额")
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            Icons.Outlined.Delete,
+                            contentDescription = "删除网吧",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BalanceLogCard(log: BalanceLog) {
+    val label = when (log.type) {
+        "topup" -> "充值"
+        "spend" -> "消费"
+        else -> "调整"
+    }
+    val deltaText = when (log.type) {
+        "topup" -> "+${formatYen(log.amount)}"
+        "spend" -> "-${formatYen(log.amount)}"
+        else -> "设为 ${formatYen(log.balanceAfter)}"
+    }
+    val deltaColor = when (log.type) {
+        "topup" -> MaterialTheme.colorScheme.tertiary
+        "spend" -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+
+    OutlinedCard(
+        shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = record.cafeName.firstOrNull()?.toString() ?: "网",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = record.cafeName,
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "${log.cafeName} · $label",
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val meta = buildList {
-                    add(record.date)
-                    if (record.hours > 0) add("${record.hours}小时")
-                    if (record.note.isNotBlank()) add(record.note)
-                }.joinToString(" · ")
+                val meta = if (log.note.isNotBlank()) "${log.time} · ${log.note}" else log.time
                 Text(
                     text = meta,
                     style = MaterialTheme.typography.bodySmall,
@@ -396,95 +651,16 @@ private fun RecordItemCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = formatYen(record.fee),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Outlined.Edit, contentDescription = "编辑")
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Outlined.Delete,
-                    contentDescription = "删除",
-                    tint = MaterialTheme.colorScheme.error
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CafeStatCard(rank: Int, item: CafeSummary, grandTotal: Double) {
-    val ratio = if (grandTotal > 0) (item.totalFee / grandTotal).toFloat().coerceIn(0f, 1f) else 0f
-    val avg = if (item.count > 0) item.totalFee / item.count else 0.0
-    ElevatedCard(
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.tertiaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = rank.toString(),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = item.cafeName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    text = formatYen(item.totalFee),
+                    text = deltaText,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = { ratio },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "共去 ${item.count} 次 · 占比 ${String.format(Locale.getDefault(), "%.1f%%", ratio * 100)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = deltaColor
                 )
                 Text(
-                    text = "次均 ${formatYen(avg)}",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "还剩 ${formatYen(log.balanceAfter)}",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -516,79 +692,46 @@ private fun EmptyStateCard(title: String, subtitle: String) {
 }
 
 @Composable
-private fun RecordEditorDialog(
-    initial: CafeRecord?,
-    recentCafes: List<String>,
+private fun CafeEditorDialog(
+    initial: CafeAccount?,
     onDismiss: () -> Unit,
-    onSave: (CafeRecord) -> Unit
+    onSave: (String, Double, String) -> Unit
 ) {
-    var cafeName by remember { mutableStateOf(initial?.cafeName ?: "") }
-    var feeText by remember { mutableStateOf(initial?.fee?.toString() ?: "") }
-    var hoursText by remember { mutableStateOf(if ((initial?.hours ?: 0.0) > 0) initial!!.hours.toString() else "") }
-    var dateText by remember { mutableStateOf(initial?.date ?: todayString()) }
-    var noteText by remember { mutableStateOf(initial?.note ?: "") }
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var balanceText by remember { mutableStateOf(initial?.balance?.toString() ?: "") }
+    var note by remember { mutableStateOf(initial?.note ?: "") }
     var showError by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "添加网费记录" else "编辑网费记录") },
+        title = { Text(if (initial == null) "添加网吧" else "修改网吧与余额") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
-                    value = cafeName,
-                    onValueChange = { cafeName = it; showError = false },
-                    label = { Text("网吧名字 *") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (recentCafes.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        recentCafes.forEach { name ->
-                            AssistChip(
-                                onClick = { cafeName = name },
-                                label = { Text(name) }
-                            )
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = feeText,
-                        onValueChange = { feeText = it; showError = false },
-                        label = { Text("网费 (元) *") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = hoursText,
-                        onValueChange = { hoursText = it },
-                        label = { Text("时长 (小时)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = dateText,
-                    onValueChange = { dateText = it },
-                    label = { Text("消费日期 (YYYY-MM-DD)") },
+                    value = name,
+                    onValueChange = { name = it; showError = false },
+                    label = { Text("网吧名称 *") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = noteText,
-                    onValueChange = { noteText = it },
-                    label = { Text("备注（如包夜/包间）") },
+                    value = balanceText,
+                    onValueChange = { balanceText = it; showError = false },
+                    label = { Text("还剩多少钱 (元) *") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("备注（如卡号/位置）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (showError) {
                     Text(
-                        "请填写网吧名字和有效的网费金额",
+                        "请填写网吧名称和有效的剩余金额",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -597,29 +740,81 @@ private fun RecordEditorDialog(
         },
         confirmButton = {
             Button(onClick = {
-                val fee = feeText.toDoubleOrNull()
-                if (cafeName.isBlank() || fee == null || fee < 0.0) {
+                val bal = balanceText.toDoubleOrNull()
+                if (name.isBlank() || bal == null || bal < 0.0) {
                     showError = true
                     return@Button
                 }
-                onSave(
-                    CafeRecord(
-                        id = initial?.id ?: System.currentTimeMillis(),
-                        cafeName = cafeName.trim(),
-                        fee = fee,
-                        hours = hoursText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0,
-                        date = dateText.ifBlank { todayString() },
-                        note = noteText.trim()
-                    )
-                )
+                onSave(name.trim(), bal, note.trim())
             }) {
                 Text("保存")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun AdjustBalanceDialog(
+    cafe: CafeAccount,
+    type: String,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var amountText by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var showError by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (type == "topup") "网吧充值" else "上网消费扣费") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "${cafe.name}（当前还剩 ${formatYen(cafe.balance)}）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it; showError = false },
+                    label = { Text(if (type == "topup") "充值金额 (元) *" else "消费金额 (元) *") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("备注（选填）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (showError) {
+                    Text(
+                        "请输入大于 0 的有效金额",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val amt = amountText.toDoubleOrNull()
+                if (amt == null || amt <= 0.0) {
+                    showError = true
+                    return@Button
+                }
+                onConfirm(amt, note.trim())
+            }) {
+                Text("确认")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
 }
