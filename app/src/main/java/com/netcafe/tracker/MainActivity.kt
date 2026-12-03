@@ -13,9 +13,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -42,11 +44,16 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+data class HourlyRateTier(
+    val label: String,
+    val rate: Double
+)
+
 data class CafeAccount(
     val id: Long = System.currentTimeMillis(),
     val name: String,
     val balance: Double,
-    val minHourlyRate: Double = 0.0,
+    val hourlyRates: List<HourlyRateTier> = emptyList(),
     val note: String = "",
     val updatedAt: String = nowString()
 )
@@ -75,12 +82,34 @@ private class BalanceStorage(context: Context) {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                val rates = mutableListOf<HourlyRateTier>()
+                val ratesArr = obj.optJSONArray("hourlyRates")
+                if (ratesArr != null) {
+                    for (j in 0 until ratesArr.length()) {
+                        val rObj = ratesArr.getJSONObject(j)
+                        val rVal = rObj.optDouble("rate", 0.0)
+                        if (rVal > 0.0) {
+                            rates.add(
+                                HourlyRateTier(
+                                    label = rObj.optString("label", "普通区").ifBlank { "普通区" },
+                                    rate = rVal
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    val legacyMin = obj.optDouble("minHourlyRate", 0.0)
+                    if (legacyMin > 0.0) {
+                        rates.add(HourlyRateTier(label = "最低", rate = legacyMin))
+                    }
+                }
+
                 result.add(
                     CafeAccount(
                         id = obj.optLong("id", System.currentTimeMillis() + i),
                         name = obj.optString("name", ""),
                         balance = obj.optDouble("balance", 0.0),
-                        minHourlyRate = obj.optDouble("minHourlyRate", 0.0),
+                        hourlyRates = rates,
                         note = obj.optString("note", ""),
                         updatedAt = obj.optString("updatedAt", nowString())
                     )
@@ -93,12 +122,22 @@ private class BalanceStorage(context: Context) {
     fun saveCafes(cafes: List<CafeAccount>) {
         val arr = JSONArray()
         cafes.forEach { c ->
+            val ratesArr = JSONArray()
+            c.hourlyRates.forEach { tier ->
+                ratesArr.put(
+                    JSONObject().apply {
+                        put("label", tier.label)
+                        put("rate", tier.rate)
+                    }
+                )
+            }
             arr.put(
                 JSONObject().apply {
                     put("id", c.id)
                     put("name", c.name)
                     put("balance", c.balance)
-                    put("minHourlyRate", c.minHourlyRate)
+                    put("hourlyRates", ratesArr)
+                    put("minHourlyRate", c.hourlyRates.minOfOrNull { it.rate } ?: 0.0)
                     put("note", c.note)
                     put("updatedAt", c.updatedAt)
                 }
@@ -206,7 +245,8 @@ fun NetCafeBalanceApp() {
         val q = searchQuery.trim().lowercase(Locale.getDefault())
         cafes.filter {
             q.isEmpty() || it.name.lowercase(Locale.getDefault()).contains(q) ||
-                it.note.lowercase(Locale.getDefault()).contains(q)
+                it.note.lowercase(Locale.getDefault()).contains(q) ||
+                it.hourlyRates.any { r -> r.label.lowercase(Locale.getDefault()).contains(q) }
         }.sortedByDescending { it.balance }
     }
 
@@ -224,7 +264,7 @@ fun NetCafeBalanceApp() {
                         Column {
                             Text("网费记", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "网吧名称、最低网费与余额",
+                                "网吧名称、各区网费与剩余余额",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -280,7 +320,7 @@ fun NetCafeBalanceApp() {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("搜索网吧名称或备注...") },
+                    placeholder = { Text("搜索网吧名称、区域或备注...") },
                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                     singleLine = true,
                     shape = RoundedCornerShape(28.dp),
@@ -292,7 +332,7 @@ fun NetCafeBalanceApp() {
                 if (filteredCafes.isEmpty()) {
                     EmptyStateCard(
                         title = if (cafes.isEmpty()) "还没有记录网吧余额" else "没有找到匹配的网吧",
-                        subtitle = if (cafes.isEmpty()) "点击右下角「添加网吧」，输入网吧名称、最低每小时单价和当前余额。" else "试试更换搜索关键词。"
+                        subtitle = if (cafes.isEmpty()) "点击右下角「添加网吧」，输入网吧名称、各档每小时网费和当前余额。" else "试试更换搜索关键词。"
                     )
                 } else {
                     LazyColumn(
@@ -376,14 +416,14 @@ fun NetCafeBalanceApp() {
         CafeEditorDialog(
             initial = editingCafe,
             onDismiss = { showCafeDialog = false },
-            onSave = { name, balance, minHourlyRate, note ->
+            onSave = { name, balance, hourlyRates, note ->
                 val t = nowString()
                 val current = editingCafe
                 if (current != null) {
                     val updated = current.copy(
                         name = name,
                         balance = balance,
-                        minHourlyRate = minHourlyRate,
+                        hourlyRates = hourlyRates,
                         note = note,
                         updatedAt = t
                     )
@@ -409,7 +449,7 @@ fun NetCafeBalanceApp() {
                         id = newId,
                         name = name,
                         balance = balance,
-                        minHourlyRate = minHourlyRate,
+                        hourlyRates = hourlyRates,
                         note = note,
                         updatedAt = t
                     )
@@ -555,38 +595,6 @@ private fun CafeBalanceCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (cafe.minHourlyRate > 0.0) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(top = 4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.secondaryContainer)
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = "最低 ${formatRate(cafe.minHourlyRate)}/小时",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = "约可玩 ${formatPlayableTime(cafe.balance, cafe.minHourlyRate)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
                     val subtitle = if (cafe.note.isNotBlank()) "${cafe.note} · ${cafe.updatedAt}" else "更新于 ${cafe.updatedAt}"
                     Text(
                         text = subtitle,
@@ -594,7 +602,7 @@ private fun CafeBalanceCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 3.dp)
+                        modifier = Modifier.padding(top = 2.dp)
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
@@ -609,6 +617,38 @@ private fun CafeBalanceCard(
                         fontWeight = FontWeight.Bold,
                         color = if (cafe.balance < 10.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+
+            if (cafe.hourlyRates.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 10.dp)
+                ) {
+                    cafe.hourlyRates.sortedBy { it.rate }.forEach { tier ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${tier.label} · ${formatRate(tier.rate)}/小时",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "约可玩 ${formatPlayableTime(cafe.balance, tier.rate)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 }
             }
 
@@ -639,7 +679,7 @@ private fun CafeBalanceCard(
                 }
                 Row {
                     IconButton(onClick = onEdit) {
-                        Icon(Icons.Outlined.Edit, contentDescription = "修改网吧、单价或余额")
+                        Icon(Icons.Outlined.Edit, contentDescription = "修改网吧、各档网费或余额")
                     }
                     IconButton(onClick = onDelete) {
                         Icon(
@@ -740,27 +780,47 @@ private fun EmptyStateCard(title: String, subtitle: String) {
     }
 }
 
+private data class EditableRateRow(
+    val id: Long,
+    val label: String,
+    val rateText: String
+)
+
 @Composable
 private fun CafeEditorDialog(
     initial: CafeAccount?,
     onDismiss: () -> Unit,
-    onSave: (String, Double, Double, String) -> Unit
+    onSave: (String, Double, List<HourlyRateTier>, String) -> Unit
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var balanceText by remember { mutableStateOf(initial?.balance?.toString() ?: "") }
-    var rateText by remember {
-        mutableStateOf(
-            if ((initial?.minHourlyRate ?: 0.0) > 0.0) initial!!.minHourlyRate.toString() else ""
-        )
-    }
     var note by remember { mutableStateOf(initial?.note ?: "") }
     var showError by remember { mutableStateOf(false) }
 
+    val initialRows = remember(initial) {
+        if (initial != null && initial.hourlyRates.isNotEmpty()) {
+            initial.hourlyRates.mapIndexed { idx, tier ->
+                EditableRateRow(
+                    id = idx.toLong() + 1L,
+                    label = tier.label,
+                    rateText = if (tier.rate % 1.0 == 0.0) tier.rate.toInt().toString() else tier.rate.toString()
+                )
+            }
+        } else {
+            listOf(EditableRateRow(id = 1L, label = "大厅", rateText = ""))
+        }
+    }
+    var rateRows by remember { mutableStateOf(initialRows) }
+    var nextRowId by remember { mutableStateOf((initialRows.maxOfOrNull { it.id } ?: 1L) + 1L) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "添加网吧" else "修改网吧与余额") },
+        title = { Text(if (initial == null) "添加网吧" else "修改网吧与各档网费") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it; showError = false },
@@ -776,15 +836,67 @@ private fun CafeEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = rateText,
-                    onValueChange = { rateText = it },
-                    label = { Text("最低网费 (元/小时，选填)") },
-                    placeholder = { Text("例如：5 或 6.5") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+
+                Text(
+                    text = "每小时网费档位（选填，可加多个）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                rateRows.forEach { row ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = row.label,
+                            onValueChange = { newVal ->
+                                rateRows = rateRows.map { if (it.id == row.id) it.copy(label = newVal) else it }
+                            },
+                            label = { Text("区域") },
+                            placeholder = { Text("大厅") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.1f)
+                        )
+                        OutlinedTextField(
+                            value = row.rateText,
+                            onValueChange = { newVal ->
+                                rateRows = rateRows.map { if (it.id == row.id) it.copy(rateText = newVal) else it }
+                            },
+                            label = { Text("元/小时") },
+                            placeholder = { Text("5") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                rateRows = rateRows.filterNot { it.id == row.id }
+                            }
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = "删除此档")
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("大厅", "包间", "电竞区", "VIP").forEach { preset ->
+                        AssistChip(
+                            onClick = {
+                                val id = nextRowId++
+                                rateRows = rateRows + EditableRateRow(id = id, label = preset, rateText = "")
+                            },
+                            label = { Text("+ $preset") }
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
@@ -808,8 +920,16 @@ private fun CafeEditorDialog(
                     showError = true
                     return@Button
                 }
-                val rate = rateText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-                onSave(name.trim(), bal, rate, note.trim())
+                val parsedRates = rateRows.mapNotNull { row ->
+                    val r = row.rateText.toDoubleOrNull()
+                    if (r != null && r > 0.0) {
+                        HourlyRateTier(
+                            label = row.label.trim().ifBlank { "普通区" },
+                            rate = r
+                        )
+                    } else null
+                }
+                onSave(name.trim(), bal, parsedRates, note.trim())
             }) {
                 Text("保存")
             }
