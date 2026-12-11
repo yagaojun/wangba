@@ -1,10 +1,13 @@
 package com.netcafe.tracker
 
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -17,11 +20,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,10 +38,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.netcafe.tracker.ui.theme.NetCafeTrackerTheme
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,8 +79,65 @@ data class BalanceLog(
     val note: String = ""
 )
 
+private data class OcrSettleResult(
+    val cafe: CafeAccount,
+    val detectedBalance: Double?,
+    val detectedSpend: Double?,
+    val detectedDuration: String,
+    val rawText: String
+)
+
 private fun nowString(): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+
+private fun createTempPhotoUri(context: Context): Uri {
+    val file = File(context.cacheDir, "netcafe_settle_${System.currentTimeMillis()}.jpg")
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+}
+
+private fun parseCheckoutOcr(rawText: String, cafe: CafeAccount): OcrSettleResult {
+    val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun extractNumber(line: String): Double? {
+        val m = Regex("""(\d+(?:\.\d+)?)""").find(line)
+        return m?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+    }
+
+    var balance: Double? = null
+    var spend: Double? = null
+    var duration = ""
+
+    val balanceRegex = Regex("""(?:卡上余额|当前余额|剩余金额|账户余额|卡内余额|本金余额|余额|还剩)\s*[:：]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
+    val spendRegex = Regex("""(?:本次消费|消费金额|本次扣费|上机消费|实付金额|实付|消费)\s*[:：]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
+    val durationRegex = Regex("""(?:上机时长|消费时长|使用时长|时长)\s*[:：]?\s*([0-9]+\s*小时\s*[0-9]+\s*分[钟]?|[0-9]+\s*小时|[0-9]+\s*分[钟]?)""")
+
+    // Try full-text regex first
+    balanceRegex.find(rawText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { balance = it }
+    spendRegex.find(rawText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { spend = it }
+    durationRegex.find(rawText)?.groupValues?.getOrNull(1)?.replace(" ", "")?.let { duration = it }
+
+    // Fallback: check adjacent lines if OCR split label and value onto separate lines
+    if (balance == null || spend == null) {
+        for (i in lines.indices) {
+            val line = lines[i]
+            val next = lines.getOrNull(i + 1) ?: ""
+            if (balance == null && (line.contains("余额") || line.contains("还剩"))) {
+                balance = extractNumber(line) ?: extractNumber(next)
+            }
+            if (spend == null && (line.contains("本次消费") || line.contains("消费金额") || line.contains("扣费"))) {
+                spend = extractNumber(line) ?: extractNumber(next)
+            }
+        }
+    }
+
+    return OcrSettleResult(
+        cafe = cafe,
+        detectedBalance = balance,
+        detectedSpend = spend,
+        detectedDuration = duration,
+        rawText = rawText
+    )
+}
 
 private class BalanceStorage(context: Context) {
     private val prefs = context.getSharedPreferences("netcafe_balance_prefs_v2", Context.MODE_PRIVATE)
@@ -219,6 +286,9 @@ fun NetCafeBalanceApp() {
     val storage = remember { BalanceStorage(context) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val recognizer = remember {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
 
     var cafes by remember { mutableStateOf(storage.loadCafes()) }
     var logs by remember { mutableStateOf(storage.loadLogs()) }
@@ -230,11 +300,59 @@ fun NetCafeBalanceApp() {
     var editingCafe by remember { mutableStateOf<CafeAccount?>(null) }
     var adjustRequest by remember { mutableStateOf<AdjustRequest?>(null) }
 
+    var settleTargetCafe by remember { mutableStateOf<CafeAccount?>(null) }
+    var showPhotoSourceDialog by remember { mutableStateOf<CafeAccount?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var isScanning by remember { mutableStateOf(false) }
+    var ocrResult by remember { mutableStateOf<OcrSettleResult?>(null) }
+
     fun persist(newCafes: List<CafeAccount>, newLogs: List<BalanceLog>) {
         cafes = newCafes
         logs = newLogs
         storage.saveCafes(newCafes)
         storage.saveLogs(newLogs)
+    }
+
+    fun runOcrOnUri(uri: Uri, targetCafe: CafeAccount) {
+        isScanning = true
+        runCatching {
+            val image = InputImage.fromFilePath(context, uri)
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    isScanning = false
+                    ocrResult = parseCheckoutOcr(visionText.text, targetCafe)
+                }
+                .addOnFailureListener { e ->
+                    isScanning = false
+                    scope.launch {
+                        snackbarHostState.showSnackbar("识别失败：${e.localizedMessage ?: "请重拍清晰画面"}")
+                    }
+                }
+        }.onFailure {
+            isScanning = false
+            scope.launch {
+                snackbarHostState.showSnackbar("无法读取图片，请重试")
+            }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        val target = settleTargetCafe
+        if (success && uri != null && target != null) {
+            runOcrOnUri(uri, target)
+        }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        val target = settleTargetCafe
+        if (uri != null && target != null) {
+            runOcrOnUri(uri, target)
+        }
     }
 
     val totalBalance = remember(cafes) { cafes.sumOf { it.balance } }
@@ -264,7 +382,7 @@ fun NetCafeBalanceApp() {
                         Column {
                             Text("网费记", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "网吧名称、各区网费与剩余余额",
+                                "拍照自动结算 · 多档网费与余额",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -344,6 +462,10 @@ fun NetCafeBalanceApp() {
                                 cafe = cafe,
                                 onTopup = { adjustRequest = AdjustRequest(cafe, "topup") },
                                 onSpend = { adjustRequest = AdjustRequest(cafe, "spend") },
+                                onPhotoSettle = {
+                                    settleTargetCafe = cafe
+                                    showPhotoSourceDialog = cafe
+                                },
                                 onEdit = {
                                     editingCafe = cafe
                                     showCafeDialog = true
@@ -396,7 +518,7 @@ fun NetCafeBalanceApp() {
                 if (filteredLogs.isEmpty()) {
                     EmptyStateCard(
                         title = "暂无变动明细",
-                        subtitle = "添加网吧、充值或消费扣费后，这里会自动记录每次余额变化。"
+                        subtitle = "添加网吧、充值、消费或拍照结算后，这里会自动记录每次余额变化。"
                     )
                 } else {
                     LazyColumn(
@@ -410,6 +532,100 @@ fun NetCafeBalanceApp() {
                 }
             }
         }
+    }
+
+    if (isScanning) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("正在识别结账画面...") },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                    Text("正在提取消费金额与卡上余额")
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    showPhotoSourceDialog?.let { cafe ->
+        AlertDialog(
+            onDismissRequest = { showPhotoSourceDialog = null },
+            title = { Text("拍照自动结算 · ${cafe.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "拍下网吧结账弹窗（含「本次消费」「卡上余额」），将自动识别并更新余额。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            showPhotoSourceDialog = null
+                            val uri = createTempPhotoUri(context)
+                            pendingCameraUri = uri
+                            cameraLauncher.launch(uri)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.CameraAlt, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("直接拍照识别")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showPhotoSourceDialog = null
+                            galleryLauncher.launch("image/*")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("从相册选择照片")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showPhotoSourceDialog = null }) { Text("取消") }
+            }
+        )
+    }
+
+    ocrResult?.let { result ->
+        OcrSettleConfirmDialog(
+            result = result,
+            onDismiss = { ocrResult = null },
+            onConfirm = { newBalance, spendAmount, note ->
+                val t = nowString()
+                val cafe = result.cafe
+                val updatedCafes = cafes.map {
+                    if (it.id == cafe.id) it.copy(balance = newBalance, updatedAt = t) else it
+                }
+                val logType = if (spendAmount > 0.0) "spend" else "init"
+                val logAmount = if (spendAmount > 0.0) spendAmount else abs(cafe.balance - newBalance)
+                val newLog = BalanceLog(
+                    id = System.currentTimeMillis(),
+                    cafeId = cafe.id,
+                    cafeName = cafe.name,
+                    type = logType,
+                    amount = logAmount,
+                    balanceAfter = newBalance,
+                    time = t,
+                    note = note.ifBlank { "拍照自动结算" }
+                )
+                persist(updatedCafes, listOf(newLog) + logs)
+                ocrResult = null
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        "已结算「${cafe.name}」，当前还剩 ${formatYen(newBalance)}"
+                    )
+                }
+            }
+        )
     }
 
     if (showCafeDialog) {
@@ -560,6 +776,7 @@ private fun CafeBalanceCard(
     cafe: CafeAccount,
     onTopup: () -> Unit,
     onSpend: () -> Unit,
+    onPhotoSettle: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -659,39 +876,144 @@ private fun CafeBalanceCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilledTonalButton(
+                        onClick = onPhotoSettle,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.CameraAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("拍照结算", fontWeight = FontWeight.SemiBold)
+                    }
                     FilledTonalButton(
                         onClick = onTopup,
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.tertiaryContainer,
                             contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                         ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Text("+ 充值", fontWeight = FontWeight.SemiBold)
+                        Text("+充值", fontWeight = FontWeight.SemiBold)
                     }
                     FilledTonalButton(
                         onClick = onSpend,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Text("- 消费", fontWeight = FontWeight.SemiBold)
+                        Text("-消费", fontWeight = FontWeight.SemiBold)
                     }
                 }
                 Row {
-                    IconButton(onClick = onEdit) {
-                        Icon(Icons.Outlined.Edit, contentDescription = "修改网吧、各档网费或余额")
+                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "修改网吧、各档网费或余额", modifier = Modifier.size(19.dp))
                     }
-                    IconButton(onClick = onDelete) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Outlined.Delete,
                             contentDescription = "删除网吧",
-                            tint = MaterialTheme.colorScheme.error
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun OcrSettleConfirmDialog(
+    result: OcrSettleResult,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, Double, String) -> Unit
+) {
+    val initialBal = result.detectedBalance
+        ?: if (result.detectedSpend != null) max(0.0, ((result.cafe.balance - result.detectedSpend) * 100.0).roundToInt() / 100.0) else result.cafe.balance
+    val initialSpend = result.detectedSpend
+        ?: if (result.detectedBalance != null && result.cafe.balance > result.detectedBalance) {
+            ((result.cafe.balance - result.detectedBalance) * 100.0).roundToInt() / 100.0
+        } else 0.0
+
+    var balanceText by remember { mutableStateOf(String.format(Locale.getDefault(), "%.2f", initialBal)) }
+    var spendText by remember { mutableStateOf(if (initialSpend > 0.0) String.format(Locale.getDefault(), "%.2f", initialSpend) else "") }
+    var noteText by remember {
+        mutableStateOf(
+            if (result.detectedDuration.isNotBlank()) "拍照结算 · ${result.detectedDuration}" else "拍照结算"
+        )
+    }
+    var showError by remember { mutableStateOf(false) }
+
+    val recognizedAny = result.detectedBalance != null || result.detectedSpend != null
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("确认结算 · ${result.cafe.name}") },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = if (recognizedAny) "已从照片识别出以下数据，核对无误后点击确认：" else "未识别到明确数字，请手动输入或重拍：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = balanceText,
+                    onValueChange = { balanceText = it; showError = false },
+                    label = { Text("卡上余额 (元) *") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = spendText,
+                    onValueChange = { spendText = it },
+                    label = { Text("本次消费 (元，选填)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    label = { Text("备注 / 时长") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (showError) {
+                    Text(
+                        "请输入有效的卡上余额",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val bal = balanceText.toDoubleOrNull()
+                if (bal == null || bal < 0.0) {
+                    showError = true
+                    return@Button
+                }
+                val spd = spendText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                onConfirm(bal, spd, noteText.trim())
+            }) {
+                Text("确认结算")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable
