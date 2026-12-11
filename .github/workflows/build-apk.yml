@@ -37,10 +37,10 @@ jobs:
         run: gradle assembleRelease
 
       - name: Rename Release APK
-        run: cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/NetCafeTracker-v1.0.2-release.apk
+        run: cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/NetCafeTracker-v1.0.3-release.apk
 
       - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NetCafeTracker-v1.0.2-release
-          path: app/build/outputs/apk/release/NetCafeTracker-v1.0.2-release.apk
+          name: NetCafeTracker-v1.0.3-release
+          path: app/build/outputs/apk/release/NetCafeTracker-v1.0.3-release.apk
