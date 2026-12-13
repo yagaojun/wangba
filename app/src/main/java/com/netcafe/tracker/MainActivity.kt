@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.netcafe.tracker.ui.theme.NetCafeTrackerTheme
@@ -95,37 +96,83 @@ private fun createTempPhotoUri(context: Context): Uri {
     return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }
 
-private fun parseCheckoutOcr(rawText: String, cafe: CafeAccount): OcrSettleResult {
-    val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+private fun reconstructVisualRows(visionText: Text): List<String> {
+    val allLines = visionText.textBlocks.flatMap { it.lines }
+    if (allLines.isEmpty()) return emptyList()
 
-    fun extractNumber(line: String): Double? {
-        val m = Regex("""(\d+(?:\.\d+)?)""").find(line)
-        return m?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+    val sorted = allLines.sortedBy { it.boundingBox?.centerY() ?: 0 }
+    val rows = mutableListOf<MutableList<Text.Line>>()
+
+    for (line in sorted) {
+        val box = line.boundingBox
+        if (box == null) {
+            rows.add(mutableListOf(line))
+            continue
+        }
+        val cy = box.centerY()
+        val h = max(box.height(), 20)
+        val matchedRow = rows.lastOrNull()?.let { lastRow ->
+            val lastBox = lastRow.first().boundingBox
+            if (lastBox != null && abs(cy - lastBox.centerY()) <= max(h, lastBox.height()) * 0.65f) {
+                lastRow
+            } else null
+        }
+        if (matchedRow != null) {
+            matchedRow.add(line)
+        } else {
+            rows.add(mutableListOf(line))
+        }
     }
+
+    return rows.map { row ->
+        row.sortedBy { it.boundingBox?.left ?: 0 }
+            .joinToString(" ") { it.text.trim() }
+            .trim()
+    }.filter { it.isNotEmpty() }
+}
+
+private fun parseCheckoutOcr(visionText: Text, cafe: CafeAccount): OcrSettleResult {
+    val visualRows = reconstructVisualRows(visionText)
+    val joinedRows = visualRows.joinToString("\n")
 
     var balance: Double? = null
     var spend: Double? = null
     var duration = ""
+    var startTimeStr = ""
+    var endTimeStr = ""
 
     val balanceRegex = Regex("""(?:卡上余额|当前余额|剩余金额|账户余额|卡内余额|本金余额|余额|还剩)\s*[:：]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
     val spendRegex = Regex("""(?:本次消费|消费金额|本次扣费|上机消费|实付金额|实付|消费)\s*[:：]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
     val durationRegex = Regex("""(?:上机时长|消费时长|使用时长|时长)\s*[:：]?\s*([0-9]+\s*小时\s*[0-9]+\s*分[钟]?|[0-9]+\s*小时|[0-9]+\s*分[钟]?)""")
+    val startRegex = Regex("""上机时间\s*[:：]?\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)""")
+    val endRegex = Regex("""下机时间\s*[:：]?\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)""")
 
-    // Try full-text regex first
-    balanceRegex.find(rawText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { balance = it }
-    spendRegex.find(rawText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { spend = it }
-    durationRegex.find(rawText)?.groupValues?.getOrNull(1)?.replace(" ", "")?.let { duration = it }
+    // Scan rows top-to-bottom; keeping the LAST match ensures newest bottom notification wins
+    for (row in visualRows) {
+        balanceRegex.find(row)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { balance = it }
+        spendRegex.find(row)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { spend = it }
+        durationRegex.find(row)?.groupValues?.getOrNull(1)?.replace(" ", "")?.let { duration = it }
+        startRegex.find(row)?.groupValues?.getOrNull(1)?.let { startTimeStr = it }
+        endRegex.find(row)?.groupValues?.getOrNull(1)?.let { endTimeStr = it }
+    }
 
-    // Fallback: check adjacent lines if OCR split label and value onto separate lines
-    if (balance == null || spend == null) {
-        for (i in lines.indices) {
-            val line = lines[i]
-            val next = lines.getOrNull(i + 1) ?: ""
-            if (balance == null && (line.contains("余额") || line.contains("还剩"))) {
-                balance = extractNumber(line) ?: extractNumber(next)
-            }
-            if (spend == null && (line.contains("本次消费") || line.contains("消费金额") || line.contains("扣费"))) {
-                spend = extractNumber(line) ?: extractNumber(next)
+    if (duration.isBlank() && startTimeStr.isNotBlank() && endTimeStr.isNotBlank()) {
+        runCatching {
+            val fmt = SimpleDateFormat(
+                if (startTimeStr.length > 16) "yyyy-MM-dd HH:mm:ss" else "yyyy-MM-dd HH:mm",
+                Locale.getDefault()
+            )
+            val t1 = fmt.parse(startTimeStr)?.time
+            val t2 = fmt.parse(endTimeStr)?.time
+            if (t1 != null && t2 != null && t2 > t1) {
+                val totalMin = ((t2 - t1) / 60000L).toInt()
+                val h = totalMin / 60
+                val m = totalMin % 60
+                duration = when {
+                    h > 0 && m > 0 -> "${h}小时${m}分钟"
+                    h > 0 -> "${h}小时"
+                    else -> "${m}分钟"
+                }
             }
         }
     }
@@ -135,7 +182,7 @@ private fun parseCheckoutOcr(rawText: String, cafe: CafeAccount): OcrSettleResul
         detectedBalance = balance,
         detectedSpend = spend,
         detectedDuration = duration,
-        rawText = rawText
+        rawText = joinedRows
     )
 }
 
@@ -320,7 +367,7 @@ fun NetCafeBalanceApp() {
             recognizer.process(image)
                 .addOnSuccessListener { visionText ->
                     isScanning = false
-                    ocrResult = parseCheckoutOcr(visionText.text, targetCafe)
+                    ocrResult = parseCheckoutOcr(visionText, targetCafe)
                 }
                 .addOnFailureListener { e ->
                     isScanning = false
